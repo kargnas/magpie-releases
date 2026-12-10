@@ -1,9 +1,15 @@
 name: Release
 
-# Builds, signs, notarises and publishes magpie. Pushing a v* tag on
-# yetone/magpie dispatches here, and the builds land on this repo's
+# Builds, signs, notarises and publishes the Korean build of magpie, from
+# the v<yetone/magpie version>-ko.<n> tags of kargnas/magpie, on this repo's
 # Releases, where anyone can download them: the desktop app for macOS,
-# Windows and Linux, and the terminal-only build for every platform.
+# Windows and Linux, and the terminal-only build for every platform. The app
+# built from kargnas/magpie updates from these releases alone.
+#
+# kargnas/magpie runs no Actions, so nothing there tells this repo of a new
+# tag: every 30 minutes the version job looks for a tag above every release
+# published here, and the run builds it. A run started by hand builds the
+# version it is given.
 #
 # macOS signing is optional: without MAC_CERTIFICATE_P12 the app is only
 # ad-hoc signed (still runs after right-click → Open). With it the app is
@@ -13,29 +19,17 @@ name: Release
 # APPLE_API_KEY_ID, APPLE_API_ISSUER) or, failing that, an Apple ID
 # (APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID).
 #
-# The Windows exes are signed (Authenticode) on our own Windows machine,
-# where the certificate's key sits on a hardware token: since 2023 such a
-# key can't be a file, so no hosted runner can hold it. That machine is a
-# self-hosted runner with the label in the WINDOWS_SIGNING_RUNNER variable;
-# with the variable empty, the machine offline or the signing failed, the
-# exes go out unsigned and an issue here says so (see windows-sign). The Linux app is not signed. Each app is
-# launched on its own platform before the release goes out: it must stay
-# up and serve the gateway.
-#
-# The source is checked out with MAGPIE_DEPLOY_KEY, a read-only deploy key
-# on yetone/magpie.
+# The Windows exes and the Linux app are not signed. Each app is launched on
+# its own platform before the release goes out: it must stay up and serve the
+# gateway.
 
 on:
-  repository_dispatch:
-    types: [release]
+  schedule:
+    - cron: '7,37 * * * *'
   workflow_dispatch:
     inputs:
-      ref:
-        description: 'Git ref of yetone/magpie to build (tag or branch)'
-        required: true
-        type: string
       version:
-        description: 'Version to release (e.g., 0.1.0 — no v prefix)'
+        description: 'Version to release: a tag of kargnas/magpie without the v (e.g., 0.1.6059-ko.1)'
         required: true
         type: string
       publish:
@@ -43,12 +37,55 @@ on:
         type: boolean
         default: true
 
-env:
-  REF: ${{ github.event.client_payload.ref || github.event.inputs.ref }}
-  VERSION: ${{ github.event.client_payload.version || github.event.inputs.version }}
+# One run at a time: a run started while another builds would find the same
+# tag unreleased and build it again. GitHub keeps one run waiting, and a newer
+# one, scheduled or by hand, takes its place.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
+  # The version this run builds. With none, every job after it is skipped and
+  # the run ends green.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+
+    steps:
+      - name: Checkout magpie-releases
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - name: Pick the version
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            version=$WANT
+          else
+            tag=$(scripts/latest.sh pending "$GITHUB_REPOSITORY" kargnas/magpie)
+            if [ -z "$tag" ]; then
+              echo "No tag of kargnas/magpie is above the releases here: nothing to build."
+              exit 0
+            fi
+            version=${tag#v}
+          fi
+          # the release's tag, the app's version and scripts/latest.sh's order
+          # all take this form
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ko\.[0-9]+$ ]]; then
+            echo "::error::$version is not <x.y.z>-ko.<n>"
+            exit 1
+          fi
+          echo "Building v$version of kargnas/magpie"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   mac:
+    needs: version
+    if: needs.version.outputs.version != ''
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,9 +100,8 @@ jobs:
       - name: Checkout magpie source code
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          repository: yetone/magpie
-          ssh-key: ${{ secrets.MAGPIE_DEPLOY_KEY }}
-          ref: ${{ env.REF }}
+          repository: kargnas/magpie
+          ref: refs/tags/v${{ env.VERSION }}
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -78,9 +114,9 @@ jobs:
           P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
         run: |
           if [ -n "$P12" ]; then
-            echo "enabled=true" >> $GITHUB_OUTPUT
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            echo "enabled=false" >> $GITHUB_OUTPUT
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::warning::MAC_CERTIFICATE_P12 not set — the mac build will be ad-hoc signed and not notarised."
           fi
 
@@ -97,11 +133,11 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          echo "$CERTIFICATE_P12" | base64 --decode > $RUNNER_TEMP/certificate.p12
-          security import $RUNNER_TEMP/certificate.p12 -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          rm -f $RUNNER_TEMP/certificate.p12
+          rm -f "$RUNNER_TEMP/certificate.p12"
 
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
           if [ -z "$IDENTITY" ]; then
@@ -110,7 +146,7 @@ jobs:
             exit 1
           fi
           echo "Signing as: $IDENTITY"
-          echo "IDENTITY=$IDENTITY" >> $GITHUB_ENV
+          echo "IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
           # codesign --timestamp asks Apple's timestamp server, which now and
           # then doesn't answer: "A timestamp was expected but was not
@@ -150,13 +186,13 @@ jobs:
         # signed with none, as before.
         run: |
           ENT=build/darwin/magpie.entitlements
-          ENT_FLAGS=
-          [ -f "$ENT" ] && ENT_FLAGS="--entitlements $ENT"
+          ENT_FLAGS=()
+          [ -f "$ENT" ] && ENT_FLAGS=(--entitlements "$ENT")
           if [ -n "$IDENTITY" ]; then
             . "$RUNNER_TEMP/sign.sh"
-            sign --force --options runtime --timestamp $ENT_FLAGS --sign "$IDENTITY" magpie.app
+            sign --force --options runtime --timestamp "${ENT_FLAGS[@]}" --sign "$IDENTITY" magpie.app
           else
-            codesign --force $ENT_FLAGS --sign - magpie.app
+            codesign --force "${ENT_FLAGS[@]}" --sign - magpie.app
           fi
           codesign --verify --strict --verbose=2 magpie.app
           codesign -dv --verbose=2 magpie.app 2>&1 | grep -E 'Authority|TeamIdentifier|flags|Identifier'
@@ -173,9 +209,9 @@ jobs:
       - name: Build dmg
         run: |
           DMG=magpie-darwin-${{ matrix.arch }}.dmg
-          mkdir -p $RUNNER_TEMP/dmg
-          cp -R magpie.app $RUNNER_TEMP/dmg/
-          ln -s /Applications $RUNNER_TEMP/dmg/Applications
+          mkdir -p "$RUNNER_TEMP/dmg"
+          cp -R magpie.app "$RUNNER_TEMP/dmg/"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
           # The Intel runners' hdiutil fails now and then with "create
           # failed - Resource busy" while something still holds the image
           # it makes; the release was lost each time (yetone/magpie#1846).
@@ -183,9 +219,9 @@ jobs:
           # folder: on the Intel runners the guess came out short and every
           # try failed "No space left on device" copying magpie.app in
           # (v0.1.1911, 1913, 1915, 1918 and 1921 lost on 10-28).
-          SIZE=$(( $(du -sm $RUNNER_TEMP/dmg | cut -f1) * 5 / 4 + 32 ))m
+          SIZE=$(( $(du -sm "$RUNNER_TEMP/dmg" | cut -f1) * 5 / 4 + 32 ))m
           for try in 1 2 3 4 5; do
-            hdiutil create -volname magpie -srcfolder $RUNNER_TEMP/dmg -size $SIZE -ov -format UDZO "$DMG" && break
+            hdiutil create -volname magpie -srcfolder "$RUNNER_TEMP/dmg" -size "$SIZE" -ov -format UDZO "$DMG" && break
             [ "$try" = 5 ] && exit 1
             echo "hdiutil create failed (try $try), trying again"
             rm -f "$DMG"
@@ -195,7 +231,7 @@ jobs:
             . "$RUNNER_TEMP/sign.sh"
             sign --force --timestamp --sign "$IDENTITY" "$DMG"
           fi
-          echo "DMG=$DMG" >> $GITHUB_ENV
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
 
       - name: Notarise and staple
         # notarytool's --timeout bounds only its wait for Apple: v0.1.3737's
@@ -212,8 +248,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -n "$APPLE_API_KEY_P8" ]; then
-            echo "$APPLE_API_KEY_P8" > $RUNNER_TEMP/AuthKey.p8
-            AUTH=(--key $RUNNER_TEMP/AuthKey.p8 --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+            echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+            AUTH=(--key "$RUNNER_TEMP/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
           else
             AUTH=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
           fi
@@ -225,11 +261,11 @@ jobs:
           STATUS=$(echo "$OUT" | jq -r .status)
           if [ "$STATUS" != "Accepted" ]; then
             xcrun notarytool log "$ID" "${AUTH[@]}" || true
-            rm -f $RUNNER_TEMP/AuthKey.p8
+            rm -f "$RUNNER_TEMP/AuthKey.p8"
             echo "::error::Notarisation $STATUS"
             exit 1
           fi
-          rm -f $RUNNER_TEMP/AuthKey.p8
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
           # stapler fetches the ticket from Apple's CloudKit, which drops the
           # connection now and then (error 68): try again, and if it is still
           # down, ship the build unstapled. It is notarised (Accepted above),
@@ -263,7 +299,7 @@ jobs:
 
       - name: Remove signing keychain
         if: always() && steps.signing.outputs.enabled == 'true'
-        run: security delete-keychain $RUNNER_TEMP/app-signing.keychain-db || true
+        run: security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -277,53 +313,18 @@ jobs:
   # The terminal-only magpie (no GUI, no cgo) and the Windows app (WebView2,
   # no cgo either) cross-compile from one runner.
   cli:
+    needs: version
+    if: needs.version.outputs.version != ''
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-latest
-    outputs:
-      sign: ${{ steps.signer.outputs.sign }}
 
     steps:
-      # A job for an offline self-hosted runner waits for it for a day, and
-      # so would this release and every one tagged after it. So the release
-      # asks first: signer offline, the Windows exes go out unsigned and
-      # the run says so. RUNNER_STATUS_TOKEN reads this repo's runners
-      # (GITHUB_TOKEN can't); without it, or when the read fails, nobody
-      # knows, and the release tries to sign.
-      - name: Is the Windows signer up
-        id: signer
-        env:
-          LABEL: ${{ vars.WINDOWS_SIGNING_RUNNER }}
-          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
-        run: |
-          if [ -z "$LABEL" ]; then
-            echo "::warning::WINDOWS_SIGNING_RUNNER not set — the Windows exes will not be signed."
-            echo "sign=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -z "$GH_TOKEN" ]; then
-            echo "RUNNER_STATUS_TOKEN not set: can't tell whether the signer is up; signing"
-            echo "sign=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" \
-              -q '[.runners[] | select(.status == "online") | select(any(.labels[]; .name == env.LABEL))] | length'); then
-            echo "couldn't read the runners: can't tell whether the signer is up; signing"
-            echo "sign=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "${n:-0}" -gt 0 ]; then
-            echo "the signer ($LABEL) is up"
-            echo "sign=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::The Windows signer ($LABEL) is offline — the Windows exes of $VERSION will not be signed."
-            echo "sign=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Checkout magpie source code
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          repository: yetone/magpie
-          ssh-key: ${{ secrets.MAGPIE_DEPLOY_KEY }}
-          ref: ${{ env.REF }}
+          repository: kargnas/magpie
+          ref: refs/tags/v${{ env.VERSION }}
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -342,78 +343,11 @@ jobs:
             dist/magpie-windows-*.exe
           if-no-files-found: error
 
-  # Signs the four Windows exes (the app and the terminal-only magpie, each
-  # arch) on the machine with the token, and puts them back in build-cli
-  # for everything after. The checks and the update feed's SHA256SUMS see
-  # the signed bytes. scripts/sign-windows.ps1 says what each variable is.
-  windows-sign:
-    needs: cli
-    if: needs.cli.outputs.sign == 'true'
-    runs-on: [self-hosted, Windows, '${{ vars.WINDOWS_SIGNING_RUNNER }}']
-    # a token that wants a PIN typed or a timestamp server that never
-    # answers ends here, not after six hours
-    timeout-minutes: 20
-
-    steps:
-      - name: Checkout magpie-releases
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
-
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      # Checked against Maven Central's copy, which is the same file
-      - name: Get jsign
-        shell: pwsh
-        run: |
-          $jar = "$env:RUNNER_TEMP\jsign-7.6.jar"
-          Invoke-WebRequest https://github.com/ebourg/jsign/releases/download/7.6/jsign-7.6.jar -OutFile $jar -UseBasicParsing
-          $h = (Get-FileHash $jar -Algorithm SHA256).Hash
-          if ($h -ne '6CF58AA080E7FF82656F320CFF8D4A3BFF30408DF8766806DCBA3740DD839FA5') { throw "jsign-7.6.jar has SHA-256 $h" }
-          "SIGN_JSIGN=$jar" >> $env:GITHUB_ENV
-
-      - name: Download build
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: build-cli
-          path: dist
-
-      - name: Sign
-        shell: pwsh
-        env:
-          SIGN_STORETYPE: ${{ vars.WINDOWS_SIGNING_STORETYPE || 'PIV' }}
-          SIGN_ALIAS: ${{ vars.WINDOWS_SIGNING_ALIAS }}
-          SIGN_CERTFILE: ${{ vars.WINDOWS_SIGNING_CERTFILE }}
-          SIGN_SUBJECT: ${{ vars.WINDOWS_SIGNING_SUBJECT }}
-          SIGN_STOREPASS: ${{ secrets.WINDOWS_SIGNING_PIN }}
-        run: ./scripts/sign-windows.ps1 -Dir dist
-
-      - name: Upload signed build
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: build-cli
-          overwrite: true
-          path: |
-            dist/magpie-cli-*
-            dist/magpie-windows-*.exe
-          if-no-files-found: error
-
-      # the runner's folder outlives the job: the next one starts clean
-      - name: Clean up
-        if: always()
-        shell: pwsh
-        run: Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
-
   # Launch the Windows app for real: it has to come up and serve the gateway.
   windows-check:
-    needs: [cli, windows-sign]
-    # whatever windows-sign did: signed, the signed exes are checked and
-    # launched; skipped or failed, the unsigned ones are (build-cli is only
-    # replaced once all four are signed and checked). Releases come many
-    # an hour, so one machine down must not stop them; publish says so.
-    if: ${{ !cancelled() && needs.cli.result == 'success' }}
+    needs: [version, cli]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -430,19 +364,6 @@ jobs:
         with:
           name: build-cli
           path: dist
-
-      # on a clean hosted machine, so it is Windows' own trust that is
-      # checked, not the signing machine's
-      - name: Check the signatures
-        if: needs.windows-sign.result == 'success'
-        shell: pwsh
-        run: |
-          foreach ($n in "magpie-windows-${{ matrix.arch }}.exe", "magpie-cli-windows-${{ matrix.arch }}.exe") {
-            $s = Get-AuthenticodeSignature "dist\$n"
-            if ($s.Status -ne 'Valid') { throw "${n}: signature is $($s.Status) ($($s.StatusMessage))" }
-            if (-not $s.TimeStamperCertificate) { throw "${n}: no timestamp" }
-            Write-Output "${n}: signed by $($s.SignerCertificate.Subject)"
-          }
 
       - name: Launch magpie
         shell: pwsh
@@ -469,6 +390,10 @@ jobs:
   # The Linux app links GTK 3 and WebKitGTK 4.1, so each arch builds on its
   # own runner. Ubuntu 22.04 keeps the glibc requirement low.
   linux:
+    needs: version
+    if: needs.version.outputs.version != ''
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -483,9 +408,8 @@ jobs:
       - name: Checkout magpie source code
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          repository: yetone/magpie
-          ssh-key: ${{ secrets.MAGPIE_DEPLOY_KEY }}
-          ref: ${{ env.REF }}
+          repository: kargnas/magpie
+          ref: refs/tags/v${{ env.VERSION }}
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -528,19 +452,20 @@ jobs:
       - name: Launch magpie
         run: |
           BIN=dist/magpie-linux-${{ matrix.arch }}
-          $BIN --version | grep -F "magpie $VERSION"
-          export HOME=$(mktemp -d)
+          "$BIN" --version | grep -F "magpie $VERSION"
+          HOME=$(mktemp -d)
+          export HOME
           # no update: a release published while this one builds is newer,
           # and the app would download it beside itself as $BIN.new, which
           # went out as v0.1.1611's magpie-linux-amd64.new (15.8MB of 1612)
           export MAGPIE_UPDATE_FEED=http://127.0.0.1:9/
-          xvfb-run -a dbus-launch --exit-with-session $BIN app > $RUNNER_TEMP/magpie.log 2>&1 &
-          for i in $(seq 30); do
+          xvfb-run -a dbus-launch --exit-with-session "$BIN" app > "$RUNNER_TEMP/magpie.log" 2>&1 &
+          for _ in $(seq 30); do
             sleep 2
             curl -fs -o /dev/null http://127.0.0.1:3425/v1/models && break
           done
           sleep 5
-          curl -fs -o /dev/null http://127.0.0.1:3425/v1/models || { cat $RUNNER_TEMP/magpie.log; echo "::error::magpie did not come up"; exit 1; }
+          curl -fs -o /dev/null http://127.0.0.1:3425/v1/models || { cat "$RUNNER_TEMP/magpie.log"; echo "::error::magpie did not come up"; exit 1; }
           pkill -f "$BIN" || true
           echo "magpie ran and served the gateway"
 
@@ -552,35 +477,21 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [mac, cli, windows-sign, windows-check, linux]
-    # each need by name: windows-sign may be skipped or red and the release
-    # still goes out (unsigned), and a skipped or red job anywhere above
-    # makes the plain condition skip publish (tried on a branch)
-    if: >-
-      ${{ !cancelled()
-      && needs.mac.result == 'success' && needs.cli.result == 'success'
-      && needs.windows-check.result == 'success' && needs.linux.result == 'success'
-      && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
+    needs: [version, mac, cli, windows-check, linux]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     runs-on: ubuntu-latest
     permissions:
+      # the release, the tap on main and the picks on channels
       contents: write
-      issues: write # to say the Windows exes went out unsigned
       # for the build provenance below: the run's OIDC token, and the right
       # to store the attestation
       id-token: write
       attestations: write
 
     steps:
-      - name: Checkout magpie source code
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
-        with:
-          repository: yetone/magpie
-          ssh-key: ${{ secrets.MAGPIE_DEPLOY_KEY }}
-          ref: ${{ env.REF }}
-          fetch-depth: 0
-          fetch-tags: true
-
-      # here, not beside the tap's update: scripts/notes.sh writes the notes
+      # in its own folder: the tap's update commits all of it
       - name: Checkout magpie-releases
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
@@ -596,21 +507,22 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           ls -la
 
       # magpie only installs an update whose SHA256SUMS this signature
-      # vouches for (internal/update/signed.go in yetone/magpie): the feed
-      # at usemagpie.ai only carries them. The signed text is the line
-      # "magpie release <version>" and SHA256SUMS, so a signature for one
-      # version is no good for another. SHA256SUMS.sig is the signature in
-      # base64. The private key is the UPDATE_SIGNING_KEY secret of this
-      # repo and nowhere else; the app holds the public half.
+      # vouches for (internal/update/signed.go in kargnas/magpie). The
+      # signed text is the line "magpie release <version>" and SHA256SUMS,
+      # so a signature for one version is no good for another.
+      # SHA256SUMS.sig is the signature in base64. The private key is the
+      # UPDATE_SIGNING_KEY secret of this repo and nowhere else; the app
+      # holds the public half.
       - name: Sign checksums
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          # raw public key, base64: must be the one built into magpie
-          EXPECTED_PUBLIC: 3XuYQEohIRDF+zxGQry1iXGZ1cfKYFX3vsST6GSSbYQ=
+          # raw public key, base64: the first of signingKeys in
+          # kargnas/magpie's internal/update/signed.go, the key CI signs with
+          EXPECTED_PUBLIC: I0Vr4aLhjNjuG/m39JpTwuj5tGHFXQlG3PUaXPR8EsY=
         run: |
           set -euo pipefail
           if [ -z "$UPDATE_SIGNING_KEY" ]; then
@@ -637,32 +549,30 @@ jobs:
 
       # SLSA build provenance, signed through Sigstore with this run's own
       # GitHub identity and no key of ours: anyone checks a download with
-      #   gh attestation verify <file> -R yetone/magpie-releases
+      #   gh attestation verify <file> -R kargnas/magpie-releases
       # It says this workflow run of this repo handled exactly these bytes
       # (the dmg and zip are signed and notarised in the mac jobs, and are
-      # not changed after); the source is yetone/magpie, a different repo,
+      # not changed after); the source is kargnas/magpie, a different repo,
       # so the attestation names this repo's commit, not the source's. The
-      # updater keeps its own ed25519 check, which works offline and from the
-      # R2 mirror.
+      # app checks that it was made by .github/workflows/release.yml here
+      # (internal/update/attest.go in kargnas/magpie), so the file keeps its
+      # name. The updater keeps its own ed25519 check, which works offline.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
 
-      # The notes are written by scripts/notes.sh (DeepSeek's changelog,
-      # then its Chinese); notes.yml writes again, each hour, those of a
-      # release DeepSeek turned away (a spent balance: v0.1.2634 to 2646)
-      - name: Generate changelog
+      # yetone/magpie's own notes since the Korean release before this one,
+      # and how to install this build (scripts/notes.sh)
+      - name: Write the notes
         env:
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          # read-only lookups of who opened the issues the commits name
           GH_TOKEN: ${{ github.token }}
-        run: tap/scripts/notes.sh "v$VERSION" HEAD "$RUNNER_TEMP"
+        run: tap/scripts/notes.sh "$VERSION" "$GITHUB_REPOSITORY" "$RUNNER_TEMP"
 
-      # GitHub marks the release published last as Latest, and usemagpie.ai's
-      # /api/latest (the update feed and the downloads) serves Latest. A
-      # release whose notarisation ran long went out after newer ones and
-      # took the mark from them (v0.1.1255 on 10-15; v0.1.1891 over 1892 on
+      # GitHub marks the release published last as Latest, and the app's
+      # update check reads /releases/latest. A release whose notarisation ran
+      # long went out after newer ones and took the mark from them (in
+      # yetone/magpie-releases v0.1.1255 on 10-15; v0.1.1891 over 1892 on
       # 10-28), so this one is Latest only when no published one is newer.
       - name: Latest only when newest
         id: latest
@@ -736,74 +646,61 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: tap/scripts/latest.sh mark "$GITHUB_REPOSITORY"
 
-      - name: Probe Discord webhook
-        id: discord
-        env:
-          HOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
-        run: |
-          if [ -n "$HOOK" ]; then
-            echo "enabled=true" >> $GITHUB_OUTPUT
-          else
-            echo "enabled=false" >> $GITHUB_OUTPUT
-            echo "Discord webhook not set — skipping announcement."
-          fi
-
-      - name: Post to Discord
-        if: steps.discord.outputs.enabled == 'true'
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
-        run: |
-          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/v$VERSION"
-          MESSAGE="## magpie v$VERSION
-
-          $(cat $RUNNER_TEMP/changelog-en.md)
-
-          **Download:** ${RELEASE_URL}"
-          if [ ${#MESSAGE} -gt 1990 ]; then
-            MESSAGE="${MESSAGE:0:1987}..."
-          fi
-          jq -n --arg content "$MESSAGE" '{content: $content}' | \
-            curl -sf -H "Content-Type: application/json" -d @- "$DISCORD_WEBHOOK_URL"
-
-      # Signing is set up, and this release went out unsigned anyway: the
-      # signer was offline, or signing failed (the windows-sign job's log
-      # says why; a token that wouldn't open is held until someone fixes
-      # it). One open issue says so; releases after it, unsigned too, add
-      # a warning to their own run, not a comment each.
-      - name: Say the Windows exes went out unsigned
-        if: vars.WINDOWS_SIGNING_RUNNER != '' && needs.windows-sign.result != 'success'
+      # The app's Stable and Daily channels read their pick from this repo's
+      # channels branch, <channel>.json (internal/update/fallback.go in
+      # kargnas/magpie). Daily is the newest Korean release; Stable the
+      # newest built on yetone/magpie's own Stable pick or older. With no
+      # Korean release that old yet, stable.json is left as it is. Both
+      # files go in one commit; the branch is made on the first.
+      - name: Update the channel picks
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          OFFLINE: ${{ needs.cli.outputs.sign != 'true' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -uo pipefail
-          if [ "$OFFLINE" = true ]; then why="the signing machine was offline"; else why="signing failed: see the windows-sign job of $RUN_URL"; fi
-          echo "::warning::v$VERSION's Windows exes went out unsigned: $why"
-          title="Windows exes released unsigned"
-          n=$(gh issue list --state open --search "\"$title\" in:title" --json number,title -q ".[] | select(.title == \"$title\") | .number" | head -1) || n=""
-          if [ -n "$n" ]; then
-            echo "already said in #$n"
+          set -euo pipefail
+          R=$GITHUB_REPOSITORY
+          daily=$(tap/scripts/latest.sh newest "$R")
+          [ -n "$daily" ] || { echo "::error::$R lists no published release, though one was just published"; exit 1; }
+          upstream=$(gh api -H 'Accept: application/vnd.github.raw' 'repos/yetone/magpie/contents/stable.json?ref=channels' | jq -er .version)
+          stable=$(tap/scripts/latest.sh stable "$R" "$upstream")
+          pick() { jq -nc --arg p "$1" --arg v "${2#v}" '{path: $p, mode: "100644", type: "blob", content: ({version: $v, urgent: false} | tojson + "\n")}'; }
+          files=$(pick daily.json "$daily")
+          if [ -n "$stable" ]; then
+            files="$files $(pick stable.json "$stable")"
           else
-            gh issue create --title "$title" --body "v$VERSION went out with its Windows exes unsigned: $why. Releases after it stay unsigned until the signer works again; close this when one is signed. If the windows-sign log says signing is held, the token couldn't be opened (wrong PIN, no token, wrong alias): fix that, then delete the hold file it names on the signing machine." \
-              || echo "::warning::could not file an issue"
+            echo "::warning::No Korean release is built on yetone/magpie $upstream (its Stable pick) or older: stable.json is left as it is"
           fi
+          head=$(gh api "repos/$R/git/matching-refs/heads/channels" -q '.[] | select(.ref == "refs/heads/channels") | .object.sha')
+          base=""
+          [ -z "$head" ] || base=$(gh api "repos/$R/git/commits/$head" -q .tree.sha)
+          tree=$(jq -s --arg base "$base" '{tree: .} + (if $base == "" then {} else {base_tree: $base} end)' <<<"$files" |
+            gh api "repos/$R/git/trees" --input - -q .sha)
+          if [ "$tree" = "$base" ]; then
+            echo "The picks are already daily $daily, stable ${stable:-as it was}"
+            exit 0
+          fi
+          commit=$(jq -n --arg tree "$tree" --arg head "$head" --arg m "chore: daily $daily, stable ${stable:-as it was}" \
+              '{message: $m, tree: $tree, parents: (if $head == "" then [] else [$head] end)}' |
+            gh api "repos/$R/git/commits" --input - -q .sha)
+          if [ -n "$head" ]; then
+            gh api -X PATCH "repos/$R/git/refs/heads/channels" -f sha="$commit" --silent
+          else
+            gh api "repos/$R/git/refs" -f ref=refs/heads/channels -f sha="$commit" --silent
+          fi
+          echo "channels: daily $daily, stable ${stable:-as it was}"
 
       # Runs last, so a tap failure cannot swallow the announcement of a release
-      # that is already public. Only tag refs reach the tap: a manual dispatch
-      # from a branch builds and publishes, but must not move stable installs.
-      # Nor does a release published after a newer one (steps.latest): the
+      # that is already public. A release published after a newer one
+      # (steps.latest) does not move the tap: in yetone/magpie-releases the
       # tap went back from v0.1.1892 to 1891 on 10-28.
       #
       # Releases a few minutes apart push main in turn, and the checkout
       # above is as old as this job: v0.1.5817's push was refused ("fetch
       # first") after v0.1.5816's tap commit, and the tap stayed a version
-      # behind (magpie#8486). Each try starts from main as it is now, and
-      # stops when a newer release has been published since, whose own
+      # behind (yetone/magpie#8486). Each try starts from main as it is now,
+      # and stops when a newer release has been published since, whose own
       # run moves the tap.
       - name: Update Homebrew tap
-        if: (startsWith(env.REF, 'v') || startsWith(env.REF, 'refs/tags/v')) && steps.latest.outputs.make == 'true'
+        if: steps.latest.outputs.make == 'true'
         env:
           TAP_RELEASE_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -827,7 +724,7 @@ jobs:
               echo "Tap is already at v$VERSION."
               exit 0
             fi
-            git commit -q -m "chore: update homebrew tap, scoop bucket and winget manifests for v$VERSION"
+            git commit -q -m "chore: update homebrew tap for v$VERSION"
             if git push origin HEAD:main; then
               exit 0
             fi

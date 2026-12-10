@@ -1,143 +1,137 @@
 #!/usr/bin/env bash
-# The notes of one release: DeepSeek's changelog of its commits in English,
-# then the Chinese below a <!-- lang:zh --> marker, which usemagpie.ai serves
-# to apps set to Chinese (yetone/magpie site/worker.js).
+# The notes of one Korean release: a line naming the yetone/magpie version it
+# is built on, yetone/magpie's own notes since the Korean release before it,
+# then how to install this build. The app shows English and Korean users the
+# part of the notes above <!-- lang:zh -->; these have no such marker, so
+# they are shown whole.
 #
-#   scripts/notes.sh <tag> <end> <out>
+#   scripts/notes.sh <version> <repo> <out>
 #
-# Run inside a checkout of yetone/magpie with its tags. The commits are those
-# after the tag before <tag> up to <end> (HEAD while a release builds, the
-# tag itself when notes are written again later). It writes
-#   <out>/changelog.md     the release's whole body
-#   <out>/changelog-en.md  the English alone (for Discord)
-#   <out>/llm              "en" and "zh" on their lines when DeepSeek wrote
-#                          that part (a part it didn't write is the commit
-#                          list, or no Chinese), "none" when there are no
-#                          commits
-# and exits 0 either way: a release is never held back for its notes.
-# Release notes without both are written again each hour by notes.yml.
+# <version> is the Korean release (0.1.6059-ko.2), <repo> the repo it is
+# published in. The yetone/magpie releases taken are those above the
+# yetone/magpie version of the Korean release before it in <repo>, up to and
+# with this one's; with none before it, this one's alone. Each is its notes
+# above <!-- lang:zh --> without their install section, which points at
+# usemagpie.ai's builds, under "## v<version>", newest first, their headings
+# a level down. GitHub refuses a body over 125000 characters, so the oldest
+# are left out, and linked to, until the body fits. It writes
+# <out>/changelog.md.
 #
-# DEEPSEEK_API_KEY is the key; DEEPSEEK_URL overrides the endpoint (tests).
-# GH_TOKEN is for credits-cli.mjs's read-only lookups.
-set -u
+# GH_TOKEN reads the releases. A failed read fails the script: notes that
+# leave releases out without saying so are never published.
+set -euo pipefail
 
-CURRENT_TAG="$1"
-END="$2"
+VERSION="$1"
+REPO="$2"
 OUT="$3"
-URL="${DEEPSEEK_URL:-https://api.deepseek.com/chat/completions}"
-DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY:-}"
+UPSTREAM=yetone/magpie-releases
+SOURCE=kargnas/magpie
+# bytes, which are never fewer than characters
+LIMIT=125000
+
+[[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-ko\.[0-9]+$ ]] || { echo "notes.sh: $VERSION is not an x.y.z-ko.n version" >&2; exit 2; }
+BASE="${BASH_REMATCH[1]}"
+PREV=$("$(dirname "$0")/latest.sh" before "$REPO" "v$VERSION")
+PREV_BASE=""
+[ -z "$PREV" ] || PREV_BASE=$(sed -E 's/^v(.*)-ko\.[0-9]+$/\1/' <<<"$PREV")
+echo "v$VERSION: yetone/magpie after ${PREV_BASE:-nothing} up to $BASE (the Korean release before: ${PREV:-none})"
+
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
 mkdir -p "$OUT"
-: > "$OUT/llm"
 
-PREV_TAG=$(git tag --sort=-v:refname | grep -A1 "^${CURRENT_TAG}$" | tail -1)
-if [ -z "$PREV_TAG" ] || [ "$PREV_TAG" = "$CURRENT_TAG" ]; then
-  PREV_TAG=$(git rev-list --max-parents=0 "$END")
-fi
-echo "Commits since $PREV_TAG"
-COMMITS=$(git log "$PREV_TAG..$END" --pretty=format:"%s" --no-merges)
-echo "$COMMITS"
-# a tag on the commit of the one before has nothing to write about
-[ -n "$COMMITS" ] || echo none >> "$OUT/llm"
+# Versions compare as arrays of numbers. The release list is newest first by
+# date, so a page with nothing above the bottom of the range is past it.
+VER='def ver: ltrimstr("v") | split(".") | map(tonumber);
+  def ours: (.draft | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"));
+  def bottom: if $lo == null then .tag_name | ver >= $hi else .tag_name | ver > $lo end;'
+hi=$(jq -cn --arg v "$BASE" '$v | split(".") | map(tonumber)')
+lo=$(jq -cn --arg v "$PREV_BASE" 'if $v == "" then null else $v | split(".") | map(tonumber) end')
+: > "$T/picked"
+page=1
+while :; do
+  gh api "repos/$UPSTREAM/releases?per_page=100&page=$page" > "$T/page"
+  jq -c --argjson lo "$lo" --argjson hi "$hi" "$VER"'
+    .[] | select(ours and bottom and (.tag_name | ver <= $hi))
+    | {tag: .tag_name, body: ((.body // "") | split("<!-- lang:zh -->")[0])}' "$T/page" >> "$T/picked"
+  jq -e --argjson lo "$lo" --argjson hi "$hi" "$VER"'length == 100 and any(.[]; ours and bottom)' "$T/page" > /dev/null || break
+  page=$((page + 1))
+done
 
-CHANGELOG=""
-if [ -n "$DEEPSEEK_API_KEY" ] && [ -n "$COMMITS" ]; then
-  PROMPT="Based on the following git commit messages, generate a concise and user-friendly changelog in markdown format. Group changes by category (e.g., Features, Bug Fixes, Improvements). Only include meaningful changes, skip trivial commits. Use clear, non-technical language where possible. Output ONLY the changelog content without any preamble.
+# One release's notes as they go here: CRs gone, the install section left
+# out (a "### Install" line and the paragraph and list under it), headings
+# outside code a level down, blank lines at either end trimmed.
+english() {
+  awk '
+    { sub(/\r$/, "") }
+    /^(```|~~~)/ { code = !code }
+    !code && $0 == "### Install" { skip = 1; next }
+    skip && ($0 == "" || /^Download from / || /^- /) { next }
+    { skip = 0 }
+    !code && /^#+( |$)/ && !/^######/ { $0 = "#" $0 }
+    { line[++n] = $0 }
+    END {
+      first = 1; while (first <= n && line[first] ~ /^[ \t]*$/) first++
+      last = n; while (last >= first && line[last] ~ /^[ \t]*$/) last--
+      for (i = first; i <= last; i++) print line[i]
+    }'
+}
 
-Commit messages:
-$COMMITS"
-  RESPONSE=$(curl -s --max-time 300 "$URL" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
-    -d "$(jq -n --arg prompt "$PROMPT" '{"model": "deepseek-v4-pro", "messages": [{"role": "user", "content": $prompt}]}')") || true
-  CHANGELOG=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // empty' 2>/dev/null) || CHANGELOG=""
-  # a refusal (a spent balance, a retired model) is said, not
-  # silently turned into the commit list (10-13 to 10-14: no
-  # notes and no Chinese for four releases, yetone/magpie#2122)
-  if [ -n "$CHANGELOG" ]; then
-    echo en >> "$OUT/llm"
-  else
-    echo "::warning::DeepSeek wrote no changelog: $(echo "$RESPONSE" | jq -c '.error // .' 2>/dev/null | head -c 500)"
-  fi
-fi
-if [ -z "$CHANGELOG" ]; then
-  CHANGELOG=$(printf '### Changes\n\n'; echo "${COMMITS:-Various improvements and bug fixes}" | sed 's/^/- /')
-fi
+jq -rs 'sort_by(.tag | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[] | [.tag, (.body | @base64)] | @tsv' "$T/picked" > "$T/sorted"
+n=0
+while IFS=$'\t' read -r tag body; do
+  printf '%s' "$body" | base64 -d | english > "$T/text"
+  [ -s "$T/text" ] || continue
+  n=$((n + 1))
+  { printf '## %s\n\n' "$tag"; cat "$T/text"; echo; } > "$T/entry.$n"
+  echo "$tag" > "$T/tag.$n"
+done < "$T/sorted"
+echo "$n yetone/magpie releases with notes"
 
-# An urgent release goes to the Stable update channel at once
-# (usemagpie.ai's /api/latest?channel=stable, yetone/magpie
-# site/worker.js): a commit since the version before with an
-# `Urgent: <why>` trailer puts the line the feed looks for at the
-# top of the notes, untranslated, in every language's part.
-URGENT=$(git log "$PREV_TAG..$END" --no-merges --format='%(trailers:key=Urgent,valueonly,separator=%x0A)' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | { grep -v '^$' || true; } | awk '!seen[$0]++' | paste -sd ';' - | sed 's/;/; /g')
-# The people this release's commits credit, named last in each
-# language's part: reporters in a subject's brackets, the authors
-# of the issues it names, and commit authors other than the owner
-# (yetone/magpie site/credits-cli.mjs). Never guessed: a ref
-# from before the script, or a failure, leaves the line out.
-THANKS_EN=""; THANKS_ZH=""
-if [ -f site/credits-cli.mjs ]; then
-  if THANKS=$(node site/credits-cli.mjs thanks "$PREV_TAG..$END"); then
-    THANKS_EN=$(printf '%s\n' "$THANKS" | sed -n 1p)
-    THANKS_ZH=$(printf '%s\n' "$THANKS" | sed -n 2p)
-    echo "Thanks: ${THANKS_EN:-nobody credited}"
-  else
-    echo "::warning::credits-cli.mjs failed; the notes go out without thanks"
-  fi
-fi
-
-URGENT_LINE=""
-if [ -n "$URGENT" ]; then
-  URGENT_LINE="**Urgent release:** $URGENT"
-  echo "Urgent: $URGENT"
-fi
+FILES="https://github.com/$REPO/releases/download/v$VERSION"
+file() { printf '[`%s`](%s/%s)' "$1" "$FILES" "$1"; }
+{
+  echo "## 설치"
+  echo
+  echo "설치된 magpie는 스스로 업데이트합니다. 처음 설치한다면 아래 파일을 받으세요."
+  echo
+  echo "- **macOS (Apple Silicon):** $(file magpie-darwin-arm64.dmg)"
+  echo "- **macOS (Intel):** $(file magpie-darwin-amd64.dmg)"
+  echo "- **Windows:** $(file magpie-windows-amd64.exe) (ARM: $(file magpie-windows-arm64.exe)). 서명하지 않은 파일이라 Windows가 막으면 \"추가 정보\"를 누른 뒤 \"실행\"을 누르세요."
+  echo "- **Linux:** $(file magpie-linux-amd64) / $(file magpie-linux-arm64) (GTK 3과 WebKitGTK 4.1이 필요합니다)"
+  echo "- **터미널 전용:** \`magpie-cli-<os>-<arch>\`"
+  echo "- **Homebrew:** \`brew tap $REPO https://github.com/$REPO\` 다음 \`brew install --cask $REPO/magpie-app\` (macOS 앱) 또는 \`brew install $REPO/magpie\` (터미널 전용)"
+} > "$T/install"
 
 {
-  if [ -n "$URGENT_LINE" ]; then echo "$URGENT_LINE"; echo; fi
-  echo "$CHANGELOG"
+  echo "yetone/magpie [v$BASE](https://github.com/$UPSTREAM/releases/tag/v$BASE) 기반 한국어판입니다."
   echo
-  echo "### Install"
-  echo
-  echo "Download from [usemagpie.ai](https://usemagpie.ai), or \`curl -fsSL https://usemagpie.ai/install.sh | sh\`. An installed magpie updates itself."
-  echo
-  echo "- **macOS (Apple Silicon):** \`magpie-darwin-arm64.dmg\`"
-  echo "- **macOS (Intel):** \`magpie-darwin-amd64.dmg\`"
-  echo "- **Windows:** \`magpie-windows-amd64.exe\` (ARM: \`magpie-windows-arm64.exe\`)"
-  echo "- **Linux:** \`magpie-linux-amd64\` / \`magpie-linux-arm64\` (needs GTK 3 and WebKitGTK 4.1)"
-  echo "- **Terminal only:** \`magpie-cli-<os>-<arch>\`"
-  if [ -n "$THANKS_EN" ]; then echo; echo "$THANKS_EN"; fi
+  if [ "$n" = 0 ] && [ "$PREV_BASE" = "$BASE" ]; then
+    echo "이전 한국어판($PREV)과 yetone/magpie 버전이 같습니다. 바뀐 내용은 [${SOURCE}의 비교 화면](https://github.com/$SOURCE/compare/$PREV...v$VERSION)에서 볼 수 있습니다."
+    echo
+  fi
+} > "$T/head"
+[ "$n" != 0 ] || [ "$PREV_BASE" = "$BASE" ] || echo "::warning::$UPSTREAM has no release notes for v$BASE"
+
+# the newest that fit, with room for the line that links to the rest
+budget=$((LIMIT - $(cat "$T/head" "$T/install" | wc -c) - 1000))
+kept=0
+used=0
+while [ "$kept" -lt "$n" ]; do
+  size=$(wc -c < "$T/entry.$((kept + 1))")
+  [ $((used + size)) -le "$budget" ] || break
+  used=$((used + size))
+  kept=$((kept + 1))
+done
+
+{
+  cat "$T/head"
+  for ((i = 1; i <= kept; i++)); do cat "$T/entry.$i"; done
+  if [ "$kept" -lt "$n" ]; then
+    echo "$(cat "$T/tag.$n")부터 $(cat "$T/tag.$((kept + 1))")까지 $((n - kept))개 릴리스의 노트는 길이 제한 때문에 넣지 않았습니다. [$UPSTREAM](https://github.com/$UPSTREAM/releases)에서 볼 수 있습니다."
+    echo
+  fi
+  cat "$T/install"
 } > "$OUT/changelog.md"
-# The English alone goes to Discord; the app asks usemagpie.ai for
-# the notes in its language, served from below the marker.
-cp "$OUT/changelog.md" "$OUT/changelog-en.md"
-
-ZH=""
-if [ -n "$DEEPSEEK_API_KEY" ]; then
-  ZPROMPT="Translate the following release notes into Simplified Chinese. Keep the markdown structure, headings, links, code spans and product names (magpie, Claude Code, Codex, ...) as they are. Output ONLY the translation without any preamble.
-
-$CHANGELOG"
-  ZRESPONSE=$(curl -s --max-time 300 "$URL" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
-    -d "$(jq -n --arg prompt "$ZPROMPT" '{"model": "deepseek-v4-pro", "messages": [{"role": "user", "content": $prompt}]}')") || true
-  ZH=$(echo "$ZRESPONSE" | jq -r '.choices[0].message.content // empty' 2>/dev/null) || ZH=""
-  [ -n "$ZH" ] || echo "::warning::DeepSeek wrote no Chinese notes: $(echo "$ZRESPONSE" | jq -c '.error // .' 2>/dev/null | head -c 500)"
-fi
-if [ -n "$ZH" ]; then
-  echo zh >> "$OUT/llm"
-  {
-    echo
-    echo "<!-- lang:zh -->"
-    echo
-    if [ -n "$URGENT_LINE" ]; then echo "$URGENT_LINE"; echo; fi
-    echo "$ZH"
-    echo
-    echo "### 安装"
-    echo
-    echo "从 [usemagpie.ai](https://usemagpie.ai) 下载，或运行 \`curl -fsSL https://usemagpie.ai/install.sh | sh\`。已安装的 magpie 会自动更新。"
-    if [ -n "$THANKS_ZH" ]; then echo; echo "$THANKS_ZH"; fi
-  } >> "$OUT/changelog.md"
-else
-  echo "No Chinese notes — the English alone is published."
-fi
-cat "$OUT/changelog.md"
-exit 0
+[ "$kept" = "$n" ] || echo "::warning::$((n - kept)) of $n yetone/magpie releases' notes left out for length"
+echo "changelog.md: $(wc -c < "$OUT/changelog.md") bytes"

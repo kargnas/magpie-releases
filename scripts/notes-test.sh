@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks scripts/notes.sh against a fake DeepSeek on 127.0.0.1, in a
-# throwaway git repo: nothing reaches the network.
+# Checks scripts/notes.sh against a fake gh on PATH: nothing reaches the
+# network.
 #
 #   scripts/notes-test.sh
 set -euo pipefail
@@ -8,85 +8,91 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NOTES="$ROOT/scripts/notes.sh"
 T=$(mktemp -d)
-trap 'kill "$SRV" 2>/dev/null && wait "$SRV" 2>/dev/null; rm -rf "$T"' EXIT
+trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# the fake: answers by $T/mode (ok, balance), writes each prompt to $T/asked
-cat > "$T/fake.py" <<'EOF'
-import http.server, json, os, sys
-d = sys.argv[1]
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        prompt = body["messages"][0]["content"]
-        with open(os.path.join(d, "asked"), "a") as f: f.write(prompt + "\n\x1e\n")
-        mode = open(os.path.join(d, "mode")).read().strip()
-        if mode == "balance":
-            code, out = 402, {"error": {"message": "Insufficient Balance", "type": "insufficient_balance_error"}}
-        elif prompt.startswith("Translate"):
-            code, out = 200, {"choices": [{"message": {"content": "## 错误修复\n- 中文说明"}}]}
-        else:
-            code, out = 200, {"choices": [{"message": {"content": "## Bug Fixes\n- A user-facing note"}}]}
-        b = json.dumps(out).encode()
-        self.send_response(code); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
-open(os.path.join(d, "port"), "w").write(str(s.server_port))
-s.serve_forever()
+# the fake: this repo's published tags from $T/tags (for latest.sh before),
+# yetone/magpie-releases' release list from $T/page.<n> (an empty list past
+# the last), each call recorded in $T/calls; $T/broken makes the list fail
+cat > "$T/gh" <<'EOF'
+#!/usr/bin/env bash
+d="$(dirname "$0")"
+echo "$*" >> "$d/calls"
+case "$1 $2" in
+  "release list") cat "$d/tags" ;;
+  "api repos/yetone/magpie-releases/releases?"*)
+    [ ! -e "$d/broken" ] || { echo "HTTP 502" >&2; exit 1; }
+    p="${2##*page=}"
+    if [ -f "$d/page.$p" ]; then cat "$d/page.$p"; else echo '[]'; fi ;;
+  *) echo "fake gh: $*" >&2; exit 1 ;;
+esac
 EOF
-python3 -I "$T/fake.py" "$T" & SRV=$!
-for _ in $(seq 50); do [ -s "$T/port" ] && break; sleep 0.1; done
-[ -s "$T/port" ] || fail "the fake never listened"
-export DEEPSEEK_URL="http://127.0.0.1:$(cat "$T/port")/chat/completions"
-export DEEPSEEK_API_KEY=test-key
+chmod +x "$T/gh"
+export PATH="$T:$PATH"
+R=kargnas/magpie-releases
 
-# a repo: v0.1.1, two commits (one urgent), v0.1.2, v0.1.3 on the same commit
-R="$T/repo"; git init -q "$R"; cd "$R"
-git config user.name t; git config user.email t@example.com
-git commit -q --allow-empty -m "first"; git tag v0.1.1
-git commit -q --allow-empty -m "gateway: a fix users see"
-git commit -q --allow-empty -m "gui: another fix" -m "Urgent: requests failed"
-git tag v0.1.2; git tag v0.1.3
-git commit -q --allow-empty -m "after the tag"
+# releases v0.1.<from> down to v0.1.<to>, newest first as GitHub lists them,
+# each with notes shaped as yetone/magpie-releases' are; $3 pads each body
+releases() {
+  jq -n --argjson from "$1" --argjson to "$2" --argjson pad "${3:-0}" '[range($from; $to - 1; -1) | {
+    tag_name: "v0.1.\(.)", draft: false,
+    body: "## Improvements\n\n- change \(.)\n\("x" * $pad)\n\n```sh\n# a comment, not a heading\n```\n\n### Install\n\nDownload from [usemagpie.ai](https://usemagpie.ai), or `curl -fsSL https://usemagpie.ai/install.sh | sh`. An installed magpie updates itself.\n\n- **macOS (Apple Silicon):** `magpie-darwin-arm64.dmg`\n- **Terminal only:** `magpie-cli-<os>-<arch>`\n\nThanks to helper\(.), whose reports and code went into this release.\r\n\n<!-- lang:zh -->\n\n## 改进\n\n- 中文 \(.)\n"
+  }]'
+}
+tags() { printf '%s\n' "$@" > "$T/tags"; }
+run() { rm -rf "$T/out"; : > "$T/calls"; "$NOTES" "$@" "$R" "$T/out" > "$T/log" 2>&1 || fail "notes.sh exited $? ($*): $(cat "$T/log")"; C="$T/out/changelog.md"; }
 
-run() { rm -rf "$T/out"; "$NOTES" "$@" "$T/out" > "$T/log" 2>&1 || fail "notes.sh exited $? ($*)"; }
+# page 1: 6160 to 6061, page 2: 6060 to 5961, with a draft and stray tags on it
+releases 6160 6061 > "$T/page.1"
+releases 6060 5961 | jq '. + [{tag_name: "v0.1.6058", draft: true, body: "DRAFT"}, {tag_name: "nightly", draft: false, body: "NIGHTLY"}]' > "$T/page.2"
 
-# 1. DeepSeek writes both parts
-echo ok > "$T/mode"; : > "$T/asked"
-run v0.1.2 v0.1.2
-grep -qx en "$T/out/llm" && grep -qx zh "$T/out/llm" || fail "llm: $(cat "$T/out/llm")"
-grep -qF '<!-- lang:zh -->' "$T/out/changelog.md" || fail "no Chinese part"
-grep -qF -- '- 中文说明' "$T/out/changelog.md" || fail "no Chinese text"
-grep -qF -- '- A user-facing note' "$T/out/changelog-en.md" || fail "no English text"
-! grep -qF 'lang:zh' "$T/out/changelog-en.md" || fail "the English part has the Chinese"
-[ "$(grep -c '^\*\*Urgent release:\*\* requests failed$' "$T/out/changelog.md")" = 2 ] || fail "urgent line not in both parts"
-grep -qF 'gateway: a fix users see' "$T/asked" || fail "the commits weren't asked about"
-! grep -qF 'after the tag' "$T/asked" || fail "a commit after <end> was asked about"
-! grep -qF 'first' "$T/asked" || fail "a commit before the tag before was asked about"
+# 1. the first Korean release: its own yetone version's notes alone
+: > "$T/tags"
+run 0.1.6059-ko.1
+head -1 "$C" | grep -qF 'yetone/magpie [v0.1.6059](https://github.com/yetone/magpie-releases/releases/tag/v0.1.6059) 기반 한국어판입니다.' || fail "header: $(head -1 "$C")"
+[ "$(grep -c '^## v0\.1\.' "$C")" = 1 ] && grep -qx '## v0.1.6059' "$C" || fail "not 6059 alone: $(grep '^## v' "$C")"
+grep -qx '### Improvements' "$C" || fail "headings not a level down"
+grep -qx '# a comment, not a heading' "$C" || fail "a line in code was changed"
+grep -qx 'Thanks to helper6059, whose reports and code went into this release.' "$C" || fail "the thanks line is gone"
+! grep -q $'\r' "$C" || fail "a CR was kept"
+! grep -qF 'usemagpie.ai' "$C" || fail "yetone's install section was kept"
+! grep -qF 'lang:zh' "$C" && ! grep -qF '中文' "$C" || fail "the Chinese part was kept"
+! grep -qF 'DRAFT' "$C" || fail "a draft was taken"
+grep -qx '## 설치' "$C" || fail "no install section"
+grep -qF "(https://github.com/$R/releases/download/v0.1.6059-ko.1/magpie-darwin-arm64.dmg)" "$C" || fail "install links are not this release's"
+grep -qF "brew tap $R https://github.com/$R" "$C" || fail "no tap"
+grep -qF 'page=2' "$T/calls" && ! grep -qF 'page=3' "$T/calls" || fail "pages read: $(cat "$T/calls")"
 
-# 2. a spent balance: the commit list, no Chinese, said, exit 0
-echo balance > "$T/mode"
-run v0.1.2 v0.1.2
-[ ! -s "$T/out/llm" ] || fail "llm after a refusal: $(cat "$T/out/llm")"
-! grep -qF 'lang:zh' "$T/out/changelog.md" || fail "a Chinese part after a refusal"
-grep -qF -- '- gateway: a fix users see' "$T/out/changelog.md" || fail "no commit list"
-grep -q 'warning::DeepSeek wrote no changelog: .*insufficient_balance' "$T/log" || fail "the refusal wasn't said"
-grep -q 'warning::DeepSeek wrote no Chinese notes' "$T/log" || fail "the Chinese refusal wasn't said"
+# 2. after a Korean release: every yetone version above its own, newest first,
+# across the page boundary
+tags v0.1.6056-ko.1 v0.1.6040-ko.1
+run 0.1.6062-ko.1
+[ "$(grep '^## v0\.1\.' "$C" | tr '\n' ' ')" = "## v0.1.6062 ## v0.1.6061 ## v0.1.6060 ## v0.1.6059 ## v0.1.6058 ## v0.1.6057 " ] || fail "range: $(grep '^## v' "$C" | tr '\n' ' ')"
+! grep -qF 'NIGHTLY' "$C" || fail "a stray tag was taken"
 
-# 3. DeepSeek can't be reached: the same, exit 0
-DEEPSEEK_URL=http://127.0.0.1:9/ run v0.1.2 v0.1.2
-[ ! -s "$T/out/llm" ] || fail "llm with no answer"
-grep -qF '### Install' "$T/out/changelog.md" || fail "no body with no answer"
+# 3. a rebuild on the same yetone version: no notes, a link to what changed
+tags v0.1.6059-ko.1
+run 0.1.6059-ko.2
+! grep -q '^## v0\.1\.' "$C" || fail "notes for an empty range"
+grep -qF '(https://github.com/kargnas/magpie/compare/v0.1.6059-ko.1...v0.1.6059-ko.2)' "$C" || fail "no compare link"
 
-# 4. a tag on the commit of the one before: none, and nothing asked
-echo ok > "$T/mode"; : > "$T/asked"
-run v0.1.3 v0.1.3
-grep -qx none "$T/out/llm" || fail "llm for an empty range: $(cat "$T/out/llm")"
-! grep -q 'Commit messages' "$T/asked" || fail "a changelog was asked for no commits"
+# 4. too long: the oldest go, the newest stay, a line links to the rest
+releases 6160 6061 30000 > "$T/page.1"
+tags v0.1.6100-ko.1
+run 0.1.6110-ko.1
+[ "$(wc -c < "$C")" -le 125000 ] || fail "body is $(wc -c < "$C") bytes"
+grep -qx '## v0.1.6110' "$C" || fail "the newest was left out"
+! grep -qx '## v0.1.6101' "$C" || fail "the oldest was kept"
+grep -qF 'v0.1.6101부터' "$C" && grep -qF '[yetone/magpie-releases](https://github.com/yetone/magpie-releases/releases)' "$C" || fail "no line for what was left out"
+grep -q '::warning::.*left out for length' "$T/log" || fail "leaving notes out was not said"
+grep -qx '## 설치' "$C" || fail "no install section when cut"
 
-# 5. while building: HEAD is the end
-run v0.1.2 HEAD
-grep -qx en "$T/out/llm" || fail "HEAD as the end"
+# 5. a failed read fails: never notes with releases silently missing
+touch "$T/broken"
+if "$NOTES" 0.1.6110-ko.1 "$R" "$T/out" > "$T/log" 2>&1; then fail "a failed read wrote notes"; fi
+rm "$T/broken"
 
-echo "notes.sh: all checks pass"
+# 6. a version that is not Korean is refused
+if "$NOTES" 0.1.6110 "$R" "$T/out" > "$T/log" 2>&1; then fail "took 0.1.6110"; fi
+
+echo "notes-test: ok"
