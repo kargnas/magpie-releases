@@ -1,27 +1,27 @@
 class Magpie < Formula
   desc "Korean build of magpie: pick the model each AI coding agent uses"
   homepage "https://github.com/kargnas/magpie"
-  version "0.1.6465-ko.1"
+  version "0.1.7212-ko.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.6465-ko.1/magpie-cli-darwin-arm64"
-      sha256 "3cb0029158d4a8c9b1ad9a499e275a22d3ece781ce63054b98c179e681d7f8ad"
+      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.7212-ko.1/magpie-cli-darwin-arm64"
+      sha256 "690f2fa498f0387a1a483596731f138d31c1e81020b04e7b8382a10a54bd9bfe"
     end
     on_intel do
-      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.6465-ko.1/magpie-cli-darwin-amd64"
-      sha256 "6e7ebd4c47819aae01505df7dd494c0334d76a5eb8668d551db84700c3e7519c"
+      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.7212-ko.1/magpie-cli-darwin-amd64"
+      sha256 "f7f751d39f64db2a162694680554635c14c3ed6ef5da137b16e512c6ffdb4fcf"
     end
   end
   on_linux do
     on_arm do
-      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.6465-ko.1/magpie-cli-linux-arm64"
-      sha256 "815d9df37b8b03d48db0397bc0d7e5f84722c3b69e8536948dba7d3d536d840b"
+      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.7212-ko.1/magpie-cli-linux-arm64"
+      sha256 "1dadcd68c075073131112b74750c5ae1023d500b78c4bd5e72ff7c5c4d1a80b5"
     end
     on_intel do
-      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.6465-ko.1/magpie-cli-linux-amd64"
-      sha256 "c01b3a7c7f2dbdd317e4e5fc5e5df8a4ff7cbdef07b3d909ec2b7db163789c33"
+      url "https://github.com/kargnas/magpie-releases/releases/download/v0.1.7212-ko.1/magpie-cli-linux-amd64"
+      sha256 "6bcab19af79b522ad8fc0012f0d307cfdb8d5cec1e9df2b11f360fdb68485250"
     end
   end
 
